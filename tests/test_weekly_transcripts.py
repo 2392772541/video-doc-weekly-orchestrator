@@ -280,6 +280,7 @@ def test_stage7_need_login_pauses_and_resumes_cleanly(tmp_path: Path):
     # 第一次遇到掉登录：暂停、不上传
     r1 = wt.run_build_transcripts(
         run_dir,
+        engine="tingwu",
         cloud_list_fn=lambda: [],
         cloud_get_fn=lambda _id: {},
         cloud_save_fn=fake_save,
@@ -296,6 +297,7 @@ def test_stage7_need_login_pauses_and_resumes_cleanly(tmp_path: Path):
     login_ready = True
     r2 = wt.run_build_transcripts(
         run_dir,
+        engine="tingwu",
         cloud_list_fn=lambda: [],
         cloud_get_fn=lambda _id: {},
         cloud_save_fn=fake_save,
@@ -308,3 +310,96 @@ def test_stage7_need_login_pauses_and_resumes_cleanly(tmp_path: Path):
     assert r2["status"] == "complete"
     assert saved_called is True
     assert r2["stats"]["transcribed_ok"] == 4
+
+
+def test_stage7_default_local_engine_sibling_reuse_and_evidence_note_skip(tmp_path: Path):
+    """验证默认本机 FunASR 极速引擎、往期本地周报跨期复用，以及浏览器回执识别 /note/ 图文跳过。"""
+    run_dir = _build_sample_run(tmp_path)
+
+    # 1. 构造同级往期周报目录 vol_prev，已转写过 7709736985308732529
+    prev_run = tmp_path / "vol_prev"
+    prev_items = prev_run / "transcripts" / "items"
+    prev_items.mkdir(parents=True, exist_ok=True)
+    prev_txt = prev_items / "001_prev.txt"
+    prev_txt.write_text("这是往期周报里已经转写好的同源视频正文内容。", encoding="utf-8")
+    w.write_json(
+        prev_run / "transcripts" / "manifest.json",
+        {
+            "issue_title": "且曼内刊 - Vol.998",
+            "entries": {
+                "old-1": {
+                    "key": "old-1",
+                    "platform": "douyin",
+                    "id": "7709736985308732529",
+                    "url": "https://www.douyin.com/video/7709736985308732529",
+                    "duration_sec": 320.5,
+                    "status": "ok",
+                    "engine": "funasr_local",
+                    "chars": 21,
+                    "text_file": "transcripts/items/001_prev.txt",
+                }
+            },
+        },
+    )
+
+    # 2. 在当期 evidence 写入浏览器收藏回执，标注 7707972026081750400 实际重定向到 /note/
+    w.write_json(
+        run_dir / "evidence" / "douyin_wave1_raw.json",
+        {
+            "wave": 1,
+            "results": [
+                {
+                    "id": "7707972026081750400",
+                    "url": "https://www.douyin.com/note/7707972026081750400",
+                    "action": "clicked_collect",
+                }
+            ],
+        },
+    )
+
+    tingwu_called = False
+    extracted_urls: list[str] = []
+    funasr_calls: list[str] = []
+
+    def fake_extract(url: str, out_dir: Path, title_hint: str):
+        extracted_urls.append(url)
+        mp3 = out_dir / f"local_{len(extracted_urls)}.mp3"
+        mp3.write_bytes(b"ID3LOCAL")
+        return {"success": True, "status": "ok", "audio_path": str(mp3), "duration_sec": 60.0, "title": title_hint}
+
+    def fake_tingwu(*_args, **_kwargs):
+        nonlocal tingwu_called
+        tingwu_called = True
+        raise AssertionError("默认 local 引擎不应调用通义听悟")
+
+    def fake_funasr(audio_path: Path, out_txt: Path):
+        funasr_calls.append(audio_path.name)
+        return {"ok": True, "text": f"本机显卡转写正文_{audio_path.stem}。"}
+
+    res = wt.run_build_transcripts(
+        run_dir,
+        # 不传 engine，验证默认走 local
+        upload_to_zhuanlu=True,
+        cloud_list_fn=lambda: [],
+        cloud_get_fn=lambda _id: {},
+        cloud_save_fn=lambda **kw: {"item_id": 503, "detail_url": "https://gz.grzdt.com/zhuanlu/item/503", "action": "created", "chars": len(kw["text"])},
+        cloud_verify_fn=lambda _id: {"ok": True, "fts_ok": True},
+        extract_audio_fn=fake_extract,
+        tingwu_fn=fake_tingwu,
+        funasr_fn=fake_funasr,
+    )
+
+    assert res["ok"] is True
+    assert res["status"] == "complete"
+    assert tingwu_called is False
+    stats = res["stats"]
+    assert stats["reused_local"] == 1
+    assert stats["skipped_photo_note"] == 2  # 原 /note/ 1 条 + 回执重定向 /note/ 1 条
+    assert stats["skipped_dead_link"] == 1
+    assert stats["engine_funasr_fallback"] == 2  # top-1 和 vid-tingwu 走默认本机 FunASR
+    assert stats["transcribed_ok"] == 3
+    assert len(extracted_urls) == 2
+    assert len(funasr_calls) == 2
+    md = (run_dir / "report" / "companion_transcript.md").read_text(encoding="utf-8")
+    assert "往期周报复用（vol_prev）" in md
+    assert "这是往期周报里已经转写好的同源视频正文内容。" in md

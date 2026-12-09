@@ -42,6 +42,7 @@ SENTENCE_END_RE = re.compile(r"(?<=[。！？!?])\s*")
 DONE_STATUSES = frozenset({
     "ok",
     "reused_cloud",
+    "reused_local",
     "skipped_dead_link",
     "skipped_photo_note",
     "skipped_no_speech",
@@ -160,11 +161,116 @@ def _is_dead_video_item(state: dict[str, Any], item: dict[str, Any]) -> tuple[bo
     return False, ""
 
 
-def _is_douyin_photo_note(item: dict[str, Any]) -> bool:
-    """判断是否为抖音纯图文笔记（/note/），默认无口播音轨。"""
+def _collect_note_ids_from_evidence(run_p: Path) -> set[str]:
+    """扫描当期 evidence 中的浏览器收藏回执，找出原链接为 /video/ 但实际跳转到 /note/ 的抖音图文 ID。"""
+    note_ids: set[str] = set()
+    ev_dir = run_p / "evidence"
+    if not ev_dir.is_dir():
+        return note_ids
+    patterns = (
+        "douyin_wave*_raw.json",
+        "douyin_collection_result.json",
+        "collection_result_douyin.json",
+        "receipt_douyin_*.json",
+    )
+    seen_files: set[Path] = set()
+    for pat in patterns:
+        for fp in ev_dir.glob(pat):
+            if fp in seen_files or not fp.is_file():
+                continue
+            seen_files.add(fp)
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8-sig"))
+            except Exception:  # noqa: BLE001
+                continue
+            rows: list[Any] = []
+            if isinstance(data, dict):
+                if isinstance(data.get("results"), list):
+                    rows.extend(data["results"])
+                if isinstance(data.get("receipts"), list):
+                    rows.extend(data["receipts"])
+                if data.get("id"):
+                    rows.append(data)
+            elif isinstance(data, list):
+                rows.extend(data)
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                rid = str(row.get("id") or "").strip()
+                rurl = str(row.get("url") or row.get("final_url") or "").lower()
+                rkind = str(row.get("kind") or "").lower()
+                if rid and ("/note/" in rurl or rkind == "note"):
+                    note_ids.add(rid)
+    return note_ids
+
+
+def _is_douyin_photo_note(item: dict[str, Any], note_ids: set[str] | None = None) -> bool:
+    """判断是否为抖音纯图文笔记（直连 /note/ 或浏览器实测重定向至 /note/），默认无口播音轨。"""
     platform = str(item.get("platform") or "")
     url = str(item.get("canonical_url") or item.get("original_url") or "")
-    return platform == "douyin" and "/note/" in url.lower()
+    if platform != "douyin":
+        return False
+    if "/note/" in url.lower():
+        return True
+    if note_ids:
+        vid = str(item.get("id") or "").strip()
+        if not vid:
+            _, vid = _extract_core_id_from_url(url)
+        if vid and vid in note_ids:
+            return True
+    return False
+
+
+def _build_local_runs_index(run_p: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """扫描同级往期周报目录（runs/*/transcripts/manifest.json），建立本地已转写逐字稿复用索引。"""
+    idx: dict[tuple[str, str], dict[str, Any]] = {}
+    parent = run_p.parent
+    if not parent.is_dir():
+        return idx
+    try:
+        siblings = sorted(
+            (d for d in parent.iterdir() if d.is_dir() and d.resolve() != run_p),
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+    except Exception:  # noqa: BLE001
+        return idx
+    for sib in siblings:
+        mpath = sib / "transcripts" / "manifest.json"
+        if not mpath.is_file():
+            continue
+        try:
+            mdata = json.loads(mpath.read_text(encoding="utf-8-sig"))
+        except Exception:  # noqa: BLE001
+            continue
+        entries = mdata.get("entries")
+        if not isinstance(entries, dict):
+            continue
+        for rec in entries.values():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("status") not in {"ok", "reused_cloud", "reused_local"}:
+                continue
+            rel = str(rec.get("text_file") or "").strip()
+            if not rel:
+                continue
+            txt_p = (sib / rel).resolve()
+            if not txt_p.is_file() or txt_p.stat().st_size <= 0:
+                continue
+            plat = str(rec.get("platform") or "").strip()
+            vid = str(rec.get("id") or "").strip()
+            if not (plat and vid):
+                plat, vid = _extract_core_id_from_url(str(rec.get("url") or ""))
+            if plat and vid and (plat, vid) not in idx:
+                idx[(plat, vid)] = {
+                    "run_name": sib.name,
+                    "issue_title": str(mdata.get("issue_title") or sib.name),
+                    "text_path": txt_p,
+                    "duration_sec": rec.get("duration_sec"),
+                    "engine": str(rec.get("engine") or ""),
+                    "tingwu_detail_url": str(rec.get("tingwu_detail_url") or ""),
+                }
+    return idx
 
 
 def _extract_core_id_from_url(url: str) -> tuple[str, str]:
@@ -249,6 +355,7 @@ def _compute_stats(state: dict[str, Any], manifest: dict[str, Any]) -> dict[str,
         "non_video_total": len(non_video_items),
         "transcribed_ok": 0,
         "reused_cloud": 0,
+        "reused_local": 0,
         "engine_tingwu": 0,
         "engine_funasr_fallback": 0,
         "skipped_dead_link": 0,
@@ -268,6 +375,10 @@ def _compute_stats(state: dict[str, Any], manifest: dict[str, Any]) -> dict[str,
         st = rec.get("status", "pending")
         if st == "reused_cloud":
             counts["reused_cloud"] += 1
+            counts["transcribed_ok"] += 1
+            counts["total_transcript_chars"] += int(rec.get("chars") or 0)
+        elif st == "reused_local":
+            counts["reused_local"] += 1
             counts["transcribed_ok"] += 1
             counts["total_transcript_chars"] += int(rec.get("chars") or 0)
         elif st == "ok":
@@ -308,6 +419,9 @@ def _engine_label(rec: dict[str, Any]) -> str:
     if st == "reused_cloud":
         cid = rec.get("zhuanlu_source_id")
         return f"云端转录库复用（#{cid}）" if cid else "云端转录库复用"
+    if st == "reused_local":
+        src_run = str(rec.get("reused_from_run") or "").strip()
+        return f"往期周报复用（{src_run}）" if src_run else "往期周报本地复用"
     eng = str(rec.get("engine") or "")
     if "funasr" in eng:
         return "本机离线转写（FunASR）"
@@ -345,7 +459,7 @@ def render_companion_markdown(
             f"- **内容统计**：共 {stats['total_items']} 条"
             f"（视频 {stats['video_total']} 条，网页/工具/快讯 {stats['non_video_total']} 条）；"
             f"视频已出稿 **{stats['transcribed_ok']}** 条"
-            f"（通义听悟 {stats['engine_tingwu']} 条 / 云端复用 {stats['reused_cloud']} 条 / 本机离线兜底 {stats['engine_funasr_fallback']} 条），"
+            f"（本机离线 {stats['engine_funasr_fallback']} 条 / 通义听悟 {stats['engine_tingwu']} 条 / 云端复用 {stats['reused_cloud']} 条 / 往期本地复用 {stats['reused_local']} 条），"
             f"跳过 {stats['skipped_dead_link'] + stats['skipped_photo_note'] + stats['skipped_no_speech']} 条"
             f"（失效 {stats['skipped_dead_link']} / 图文笔记 {stats['skipped_photo_note']} / 无口播 {stats['skipped_no_speech']}），"
             f"失败或待补 {stats['extract_failed'] + stats['transcribe_failed'] + stats['pending']} 条；"
@@ -371,7 +485,7 @@ def render_companion_markdown(
         if it.get("kind") == "video":
             rec = entries.get(it["key"], {})
             st = rec.get("status", "pending")
-            if st in {"ok", "reused_cloud"}:
+            if st in {"ok", "reused_cloud", "reused_local"}:
                 badge = f"{_platform_label(it.get('platform', ''))} · {_format_duration(rec.get('duration_sec'))} · {int(rec.get('chars') or 0)}字"
             elif st == "skipped_dead_link":
                 badge = f"{_platform_label(it.get('platform', ''))} · 已跳过（原视频下架）"
@@ -422,7 +536,7 @@ def render_companion_markdown(
                 meta_parts = [f"平台：{plat_name}"]
                 if rec.get("duration_sec"):
                     meta_parts.append(f"时长：{_format_duration(rec.get('duration_sec'))}")
-                if st in {"ok", "reused_cloud"}:
+                if st in {"ok", "reused_cloud", "reused_local"}:
                     meta_parts.append(f"来源：{_engine_label(rec)}")
                     meta_parts.append(f"字数：{int(rec.get('chars') or 0):,}")
                 lines.append("- " + " | ".join(meta_parts))
@@ -432,7 +546,7 @@ def render_companion_markdown(
                     lines.append(f"- 附注：{it['body']}")
                 lines.append("")
 
-                if st in {"ok", "reused_cloud"}:
+                if st in {"ok", "reused_cloud", "reused_local"}:
                     txt_rel = str(rec.get("text_file") or "")
                     txt_content = ""
                     if txt_rel:
@@ -487,7 +601,7 @@ def build_zhuanlu_summary(state: dict[str, Any], stats: dict[str, Any]) -> str:
 def run_build_transcripts(
     run_dir: Path | str,
     *,
-    engine: str = "tingwu",
+    engine: str = "local",
     headless: bool = False,
     upload_to_zhuanlu: bool = True,
     upload_partial: bool = False,
@@ -684,6 +798,14 @@ def run_build_transcripts(
         cloud_list_error = str(exc)
         _log(f"[Stage7] 云端查重列表暂时不可达（将直接提取转写）：{cloud_list_error}")
 
+    # 1.2 扫描同级往期周报目录建立本地逐字稿复用索引，并从浏览器收藏回执中收集实测跳转到 /note/ 的抖音图文 ID
+    local_runs_index = _build_local_runs_index(run_p)
+    if local_runs_index:
+        _log(f"[Stage7] 已加载本地往期周报查重索引：{len(local_runs_index)} 条视频可直接复用")
+    evidence_note_ids = _collect_note_ids_from_evidence(run_p)
+    if evidence_note_ids:
+        _log(f"[Stage7] 从浏览器收藏回执识别出 {len(evidence_note_ids)} 条重定向图文笔记（/note/）")
+
     video_items = [it for it in state.get("items", []) if it.get("kind") == "video"]
     quota_exhausted = bool(manifest.get("quota_exhausted_at")) and engine == "tingwu"
     processed_this_call = 0
@@ -695,7 +817,7 @@ def run_build_transcripts(
         existing = entries.get(key)
         if not force and isinstance(existing, dict) and existing.get("status") in DONE_STATUSES:
             # 校验文本文件确实还在才跳过
-            if existing.get("status") in {"ok", "reused_cloud"}:
+            if existing.get("status") in {"ok", "reused_cloud", "reused_local"}:
                 rel = str(existing.get("text_file") or "")
                 if rel and (run_p / rel).is_file() and (run_p / rel).stat().st_size > 0:
                     continue
@@ -731,8 +853,8 @@ def run_build_transcripts(
             _log(f"[Stage7] [{seq_idx}/{len(video_items)}] 跳过失效视频：{title}")
             continue
 
-        # 2.2 抖音纯图文笔记跳过（无口播音轨）
-        if _is_douyin_photo_note(it):
+        # 2.2 抖音纯图文笔记跳过（含直连 /note/ 与浏览器收藏实测重定向至 /note/）
+        if _is_douyin_photo_note(it, evidence_note_ids):
             entries[key] = {
                 "key": key,
                 "seq": seq_idx,
@@ -748,7 +870,7 @@ def run_build_transcripts(
             _log(f"[Stage7] [{seq_idx}/{len(video_items)}] 跳过抖音图文笔记：{title}")
             continue
 
-        # 2.3 云端 zhuanlu 命中直接复用（零提音、零听悟额度）
+        # 2.3 云端 zhuanlu 命中直接复用（零提音、零转写耗时）
         plat_k, cid_k = _extract_core_id_from_url(url)
         cloud_hit = cloud_index.get((plat_k or platform, cid_k or vid))
         if cloud_hit and not force and cloud_get_fn is not None:
@@ -780,7 +902,40 @@ def run_build_transcripts(
                     _log(f"[Stage7] [{seq_idx}/{len(video_items)}] 复用云端转录 #{cloud_hit['id']}：{title}（{len(cleaned)}字）")
                     continue
             except Exception as exc:  # noqa: BLE001
-                _log(f"[Stage7] 云端拉取 #{cloud_hit['id']} 失败，改走提取转写：{exc}")
+                _log(f"[Stage7] 云端拉取 #{cloud_hit['id']} 失败，改走后续查重/提取：{exc}")
+
+        # 2.35 本地往期周报同源视频逐字稿命中直接复用（零提音、零重复转写）
+        local_hit = local_runs_index.get((plat_k or platform, cid_k or vid))
+        if local_hit and not force:
+            try:
+                raw_local_text = Path(local_hit["text_path"]).read_text(encoding="utf-8-sig")
+                cleaned_local = clean_and_paragraph_text(raw_local_text, auto_paragraph=False)
+                if cleaned_local:
+                    per_item_abs.write_text(cleaned_local, encoding="utf-8")
+                    entries[key] = {
+                        "key": key,
+                        "seq": seq_idx,
+                        "title": title,
+                        "platform": platform,
+                        "id": vid,
+                        "url": url,
+                        "duration_sec": local_hit.get("duration_sec"),
+                        "status": "reused_local",
+                        "engine": "local_runs_cache",
+                        "reused_from_run": local_hit["run_name"],
+                        "tingwu_detail_url": local_hit.get("tingwu_detail_url", ""),
+                        "chars": len(cleaned_local),
+                        "text_file": per_item_rel,
+                        "updated_at": _utc_now(),
+                    }
+                    _save_manifest(manifest_path, manifest)
+                    _log(
+                        f"[Stage7] [{seq_idx}/{len(video_items)}] 复用往期本地逐字稿（{local_hit['run_name']}）："
+                        f"{title}（{len(cleaned_local)}字）"
+                    )
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                _log(f"[Stage7] 本地往期复用读取失败（{local_hit.get('run_name')}），改走提取转写：{exc}")
 
         # 2.4 免费提取轻量化 16kHz 单声道 MP3
         _log(f"[Stage7] [{seq_idx}/{len(video_items)}] 提取音频：{title}")
@@ -808,8 +963,13 @@ def run_build_transcripts(
         if not ext_ok:
             ext_status = str(ext_res.get("status") if isinstance(ext_res, dict) else getattr(ext_res, "status", "error"))
             ext_msg = str(ext_res.get("message") if isinstance(ext_res, dict) else getattr(ext_res, "message", "提音失败"))
-            # 如果平台明确无音轨，直接归类为无口播跳过
-            final_status = "skipped_no_speech" if "无音轨" in ext_msg or "不包含音频流" in ext_msg else "extract_failed"
+            # 如果平台明确为图文笔记或无音轨，直接归类为对应跳过状态
+            if "图文" in ext_msg or "/note/" in ext_msg.lower():
+                final_status = "skipped_photo_note"
+            elif "无音轨" in ext_msg or "不包含音频流" in ext_msg:
+                final_status = "skipped_no_speech"
+            else:
+                final_status = "extract_failed"
             entries[key] = {
                 "key": key,
                 "seq": seq_idx,
